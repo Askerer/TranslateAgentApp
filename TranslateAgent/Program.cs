@@ -1,4 +1,6 @@
+using Microsoft.EntityFrameworkCore;
 using OpenAI.Extensions;
+using TranslateAgent.Data;
 using TranslateAgent.Hubs;
 using TranslateAgent.Services;
 
@@ -17,6 +19,14 @@ builder.Services.AddSignalR(options =>
 
 // Room 管理（Singleton：全 app 共用一份房間表）
 builder.Services.AddSingleton<IRoomManager, InMemoryRoomManager>();
+
+// PostgreSQL + EF Core
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+
+// 記憶體快取（術語庫）
+builder.Services.AddMemoryCache();
+builder.Services.AddScoped<IGlossaryService, GlossaryService>();
 
 // OpenAI SDK（讀取 appsettings.json 的 OpenAI:ApiKey）
 builder.Services.AddOpenAIService(settings =>
@@ -51,6 +61,13 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+// 自動建立/遷移資料庫（開發用，正式環境應改用 dotnet ef migrate）
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    db.Database.Migrate();
+}
+
 // ── Middleware ────────────────────────────────────────────
 
 app.UseCors("AllowFrontend");
@@ -67,7 +84,7 @@ app.MapGet("/health", () => Results.Ok(new
 {
     Status = "Healthy",
     Timestamp = DateTimeOffset.UtcNow,
-    Version = "1.0.0-phase2"
+    Version = "1.0.0-phase3"
 }));
 
 app.Run();

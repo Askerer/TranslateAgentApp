@@ -16,6 +16,7 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
     private readonly IRoomManager _roomManager;
     private readonly IOpenAISTTService _sttService;
     private readonly IOpenAITranslationService _translationService;
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<AudioProcessingPipeline> _logger;
     private CancellationTokenSource? _cts;
     private Task? _consumeTask;
@@ -25,6 +26,7 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
         IRoomManager roomManager,
         IOpenAISTTService sttService,
         IOpenAITranslationService translationService,
+        IServiceScopeFactory scopeFactory,
         ILogger<AudioProcessingPipeline> logger)
     {
         // BoundedChannel 防止記憶體爆炸，滿了就丟最舊的（即時語音可以丟幀）
@@ -38,6 +40,7 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
         _roomManager = roomManager;
         _sttService = sttService;
         _translationService = translationService;
+        _scopeFactory = scopeFactory;
         _logger = logger;
     }
 
@@ -87,8 +90,16 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
                 }
 
                 // ── Step 1: STT (Whisper) ─────────────────────────
-                // TODO Phase 3: 從快取取得術語 prompt hint
-                var promptHint = (string?)null; // Phase 3 接上 glossary cache
+                // 從 glossary 快取取得術語 prompt hint
+                string? promptHint = null;
+                string? glossaryJson = null;
+                using (var scope = _scopeFactory.CreateScope())
+                {
+                    var glossaryService = scope.ServiceProvider.GetRequiredService<IGlossaryService>();
+                    promptHint = await glossaryService.GetPromptHintAsync(ct: ct);
+                    glossaryJson = await glossaryService.GetGlossaryJsonAsync(ct: ct);
+                }
+
                 var language = room.SourceLanguage;
 
                 var originalText = await _sttService.TranscribeAsync(
@@ -120,8 +131,7 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
                     .SendAsync("ReceiveSubtitle", interimSubtitle, ct);
 
                 // ── Step 2: MT (GPT-4o-mini) ──────────────────────
-                // TODO Phase 3: 從快取取得術語對照表 JSON
-                var glossaryJson = (string?)null; // Phase 3 接上 glossary cache
+                // glossaryJson 已在 Step 1 從快取取得
 
                 var translatedText = await _translationService.TranslateAsync(
                     originalText,
