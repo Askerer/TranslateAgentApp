@@ -1,3 +1,4 @@
+using OpenAI.Extensions;
 using TranslateAgent.Hubs;
 using TranslateAgent.Services;
 
@@ -16,6 +17,17 @@ builder.Services.AddSignalR(options =>
 
 // Room 管理（Singleton：全 app 共用一份房間表）
 builder.Services.AddSingleton<IRoomManager, InMemoryRoomManager>();
+
+// OpenAI SDK（讀取 appsettings.json 的 OpenAI:ApiKey）
+builder.Services.AddOpenAIService(settings =>
+{
+    settings.ApiKey = builder.Configuration["OpenAI:ApiKey"]
+        ?? throw new InvalidOperationException("OpenAI:ApiKey is not configured.");
+});
+
+// OpenAI 服務封裝
+builder.Services.AddSingleton<IOpenAISTTService, OpenAISTTService>();
+builder.Services.AddSingleton<IOpenAITranslationService, OpenAITranslationService>();
 
 // 音訊處理管線（Singleton + HostedService 啟動消費者）
 builder.Services.AddSingleton<AudioProcessingPipeline>();
@@ -55,7 +67,7 @@ app.MapGet("/health", () => Results.Ok(new
 {
     Status = "Healthy",
     Timestamp = DateTimeOffset.UtcNow,
-    Version = "1.0.0-phase1"
+    Version = "1.0.0-phase2"
 }));
 
 app.Run();

@@ -7,14 +7,15 @@ namespace TranslateAgent.Services;
 
 /// <summary>
 /// 基於 System.Threading.Channels 的生產者/消費者音訊處理管線。
-/// Phase 1：收到音訊後直接 echo 一個 stub 字幕回去，驗證整條通路。
-/// Phase 2：替換消費者邏輯為 OpenAI STT → MT 管線。
+/// 消費者邏輯：OpenAI STT (Whisper) → MT (GPT-4o-mini) → SignalR 廣播。
 /// </summary>
 public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedService, IDisposable
 {
     private readonly Channel<AudioChunkMessage> _channel;
     private readonly IHubContext<TranslationHub> _hubContext;
     private readonly IRoomManager _roomManager;
+    private readonly IOpenAISTTService _sttService;
+    private readonly IOpenAITranslationService _translationService;
     private readonly ILogger<AudioProcessingPipeline> _logger;
     private CancellationTokenSource? _cts;
     private Task? _consumeTask;
@@ -22,6 +23,8 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
     public AudioProcessingPipeline(
         IHubContext<TranslationHub> hubContext,
         IRoomManager roomManager,
+        IOpenAISTTService sttService,
+        IOpenAITranslationService translationService,
         ILogger<AudioProcessingPipeline> logger)
     {
         // BoundedChannel 防止記憶體爆炸，滿了就丟最舊的（即時語音可以丟幀）
@@ -33,6 +36,8 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
 
         _hubContext = hubContext;
         _roomManager = roomManager;
+        _sttService = sttService;
+        _translationService = translationService;
         _logger = logger;
     }
 
@@ -66,8 +71,7 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
 
     /// <summary>
     /// 消費者：持續從 Channel 讀取音訊並處理。
-    /// Phase 1 stub：直接回傳 echo 字幕驗證通路。
-    /// Phase 2 TODO：呼叫 IOpenAISTTService → IOpenAITranslationService
+    /// 管線：STT (Whisper + prompt hint) → MT (GPT-4o-mini + glossary) → SignalR 廣播
     /// </summary>
     private async Task ConsumeAsync(CancellationToken ct)
     {
@@ -82,22 +86,68 @@ public sealed class AudioProcessingPipeline : IAudioProcessingPipeline, IHostedS
                     continue;
                 }
 
-                // ── Phase 1 Stub ───────────────────────────────
-                // 真實管線在 Phase 2 替換：STT → MT
-                var subtitle = new SubtitleMessage(
+                // ── Step 1: STT (Whisper) ─────────────────────────
+                // TODO Phase 3: 從快取取得術語 prompt hint
+                var promptHint = (string?)null; // Phase 3 接上 glossary cache
+                var language = room.SourceLanguage;
+
+                var originalText = await _sttService.TranscribeAsync(
+                    chunk.AudioData,
+                    chunk.MimeType,
+                    promptHint,
+                    language,
+                    ct);
+
+                if (string.IsNullOrWhiteSpace(originalText))
+                {
+                    _logger.LogDebug("STT returned empty for session {SessionId}, skipping.", chunk.SessionId);
+                    continue;
+                }
+
+                // 先廣播 interim 字幕（原文已辨識，翻譯中）
+                var interimSubtitle = new SubtitleMessage(
                     SessionId: chunk.SessionId,
-                    OriginalText: $"[STT Stub] Received {chunk.AudioData.Length} bytes",
-                    TranslatedText: $"[MT Stub] 已接收 {chunk.AudioData.Length} bytes 的音訊",
+                    OriginalText: originalText,
+                    TranslatedText: "",
+                    SourceLanguage: room.SourceLanguage,
+                    TargetLanguage: room.TargetLanguage,
+                    IsFinal: false,
+                    Timestamp: DateTimeOffset.UtcNow
+                );
+
+                await _hubContext.Clients
+                    .Group(chunk.SessionId)
+                    .SendAsync("ReceiveSubtitle", interimSubtitle, ct);
+
+                // ── Step 2: MT (GPT-4o-mini) ──────────────────────
+                // TODO Phase 3: 從快取取得術語對照表 JSON
+                var glossaryJson = (string?)null; // Phase 3 接上 glossary cache
+
+                var translatedText = await _translationService.TranslateAsync(
+                    originalText,
+                    room.SourceLanguage,
+                    room.TargetLanguage,
+                    glossaryJson,
+                    ct);
+
+                // ── Step 3: 廣播最終字幕 ──────────────────────────
+                var finalSubtitle = new SubtitleMessage(
+                    SessionId: chunk.SessionId,
+                    OriginalText: originalText,
+                    TranslatedText: translatedText ?? "[Translation unavailable]",
                     SourceLanguage: room.SourceLanguage,
                     TargetLanguage: room.TargetLanguage,
                     IsFinal: true,
                     Timestamp: DateTimeOffset.UtcNow
                 );
-                // ── End Stub ───────────────────────────────────
 
                 await _hubContext.Clients
                     .Group(chunk.SessionId)
-                    .SendAsync("ReceiveSubtitle", subtitle, ct);
+                    .SendAsync("ReceiveSubtitle", finalSubtitle, ct);
+
+                _logger.LogInformation(
+                    "Session {SessionId}: [{Source}] → [{Target}]",
+                    chunk.SessionId, originalText, translatedText);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
