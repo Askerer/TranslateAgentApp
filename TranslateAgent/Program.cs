@@ -9,6 +9,11 @@ var builder = WebApplication.CreateBuilder(args);
 // ── Services ─────────────────────────────────────────────
 
 builder.Services.AddControllers();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(c =>
+{
+    c.SwaggerDoc("v1", new() { Title = "TranslateAgent API", Version = "v1" });
+});
 
 // SignalR：允許接收較大的音訊切片
 builder.Services.AddSignalR(options =>
@@ -71,6 +76,13 @@ using (var scope = app.Services.CreateScope())
 // ── Middleware ────────────────────────────────────────────
 
 app.UseCors("AllowFrontend");
+
+if (app.Environment.IsDevelopment())
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "TranslateAgent v1"));
+}
+
 app.UseHttpsRedirection();
 app.UseAuthorization();
 
